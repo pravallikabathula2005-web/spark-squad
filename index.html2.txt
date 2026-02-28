@@ -1,0 +1,97 @@
+import os
+import re
+from openai import OpenAI
+from dotenv import load_dotenv
+import tiktok
+
+load_dotenv()
+client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+class SymptomTool:
+    """Medical symptom checker tool - maps symptoms to possible diseases."""
+    def _init_(self):
+        self.symptoms_to_diseases = {
+            'fever': ['common cold', 'flu', 'malaria', 'COVID-19'],
+            'cough': ['common cold', 'flu', 'pneumonia', 'asthma'],
+            'headache': ['migraine', 'tension headache', 'sinusitis', 'dehydration'],
+            'fatigue': ['anemia', 'chronic fatigue', 'depression', 'thyroid issues'],
+            'nausea': ['food poisoning', 'migraine', 'pregnancy', 'gastroenteritis'],
+            'shortness of breath': ['asthma', 'anxiety', 'pneumonia', 'heart issues']
+        }
+
+    def check(self, symptoms_str):
+        symptoms = [s.strip().lower() for s in symptoms_str.split(',')]
+        diseases = set()
+        for symptom in symptoms:
+            if symptom in self.symptoms_to_diseases:
+                diseases.update(self.symptoms_to_diseases[symptom])
+        return list(diseases) if diseases else ["No matches found; see a doctor."]
+
+class MedicalReActAgent:
+    def _init_(self):
+        self.tool = SymptomTool()
+        self.memory = []  
+        self.max_tokens = 3000
+        self.encoding = tiktoken.encoding_for_model("gpt-3.5-turbo")
+
+    def add_message(self, role, content):
+        self.memory.append({"role": role, "content": content})
+        
+        total_tokens = sum(len(self.encoding.encode(m["content"])) for m in self.memory)
+        while total_tokens > self.max_tokens and len(self.memory) > 1:
+            self.memory.pop(1)
+            total_tokens = sum(len(self.encoding.encode(m["content"])) for m in self.memory)
+
+    def parse_action(self, text):
+        
+        action_match = re.search(r"Action:\s*symptom_checker:\s*(.+)", text)
+        if action_match:
+            return "symptom_checker", action_match.group(1).strip()
+        return None, None
+
+    def run(self, query):
+        self.add_message("user", query)
+        max_steps = 5  
+
+        for step in range(max_steps):
+            
+            history = "\n".join([f"{m['role']}: {m['content']}" for m in self.memory[-5:]])  
+            prompt = f"""You are a medical symptom analysis agent. Follow ReAct: Thought, Action (if needed), PAUSE, then wait for Observation.
+Tools: Only 'symptom_checker: <list symptoms e.g., fever, cough>'.
+If enough info, give Final Answer with disclaimer.
+Current query: {query}
+History:
+{history}
+
+Respond ONLY in this format:
+Thought: [your reasoning]
+Action: [if needed]
+OR
+Final Answer: [response]"""
+
+            response = client.chat.completions.create(
+                model="gpt-3.5-turbo",
+                messages=[{"role": "system", "content": prompt}],
+                temperature=0.1
+            )
+            agent_output = response.choices[0].message.content.strip()
+            self.add_message("assistant", agent_output)
+
+            action_type, action_input = self.parse_action(agent_output)
+            if action_type == "symptom_checker":
+                observation = self.tool.check(action_input)
+                obs_msg = f"Observation: Possible diseases: {', '.join(observation)}"
+                self.add_message("system", obs_msg)
+                print(f"Step {step+1}: {agent_output}\n{obs_msg}\n")
+            elif "Final Answer:" in agent_output:
+                print(f"Final Answer: {agent_output.split('Final Answer:')[-1].strip()}")
+                return agent_output.split('Final Answer:')[-1].strip()
+            else:
+                print(f"Step {step+1}: {agent_output}\nNo action taken.\n")
+                return "Unable to resolve with available tools."
+
+
+agent = MedicalReActAgent()
+query = input("Enter symptoms (e.g., fever, cough): ")
+result = agent.run(query)
+print(result)
